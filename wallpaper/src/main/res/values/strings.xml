@@ -1,0 +1,4 @@
+<resources>
+    <string name="wallpaper_name">Atmos Engine</string>
+    <string name="wallpaper_description">Native live wallpaper with configurable atmospheric effects</string>
+</resources>
