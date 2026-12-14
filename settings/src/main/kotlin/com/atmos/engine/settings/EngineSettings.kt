@@ -22,6 +22,7 @@ data class Preferences(
     val dayPreset: String = "", val nightPreset: String = "", val dayHour: Int = 7, val nightHour: Int = 19,
     val seasonal: Boolean = false, val dayIntensity: Boolean = false,
     val weather: Boolean = false, val latitude: String = "", val longitude: String = "",
+    val economicalRendering: Boolean = true,
 )
 
 class UserSettings(context: Context) {
@@ -39,12 +40,13 @@ class UserSettings(context: Context) {
     private val weather = booleanPreferencesKey("weather")
     private val latitude = stringPreferencesKey("latitude")
     private val longitude = stringPreferencesKey("longitude")
+    private val economicalRendering = booleanPreferencesKey("economical_rendering")
     val flow = store.data.map {
         Preferences(runCatching { ThemeMode.valueOf(it[theme].orEmpty()) }.getOrDefault(ThemeMode.DARK),
             it[diagnostics] ?: false, it[automation] ?: false, it[favoriteRotation] ?: false,
             it[day].orEmpty(), it[night].orEmpty(), it[morning] ?: 7, it[evening] ?: 19,
             it[seasonal] ?: false, it[dayIntensity] ?: false, it[weather] ?: false,
-            it[latitude].orEmpty(), it[longitude].orEmpty())
+            it[latitude].orEmpty(), it[longitude].orEmpty(), it[economicalRendering] ?: true)
     }
 
     suspend fun update(value: Preferences) { store.edit {
@@ -53,6 +55,7 @@ class UserSettings(context: Context) {
         it[morning] = value.dayHour; it[evening] = value.nightHour; it[seasonal] = value.seasonal
         it[dayIntensity] = value.dayIntensity; it[weather] = value.weather
         it[latitude] = value.latitude; it[longitude] = value.longitude
+        it[economicalRendering] = value.economicalRendering
     } }
 }
 
@@ -90,9 +93,9 @@ class Performance(context: Context) {
 
     fun frame(milliseconds: Float) { average = if (average == 0f) milliseconds else average * .94f + milliseconds * .06f }
 
-    fun profile(requested: Quality, fps: Int, refresh: Int): RenderProfile {
+    fun profile(requested: Quality, fps: Int, refresh: Int, economical: Boolean): RenderProfile {
         val effective = when {
-            thermal >= PowerManager.THERMAL_STATUS_SEVERE || power.isPowerSaveMode -> Quality.ECO
+            economical || lowPower -> Quality.ECO
             requested == Quality.ADAPTIVE -> adaptive
             else -> requested
         }

@@ -53,6 +53,15 @@ import com.atmos.engine.storage.PresetRecord
                 }
             }
         }
+        item {
+            Eyebrow(tr("PERFORMANCE", "ПРОИЗВОДИТЕЛЬНОСТЬ"))
+            SettingToggle(tr("Save battery", "Экономия батареи"), prefs.economicalRendering) {
+                model.updatePreferences(prefs.copy(economicalRendering = it))
+            }
+            Text(tr("Up to 30 FPS, lighter effects and no tilt response. Turn off for up to 120 FPS on supported displays.",
+                "До 30 FPS, облегчённые эффекты и без реакции на наклон. Выключи для плавности до 120 FPS на поддерживаемом экране."),
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
         item { SettingToggle(tr("Render diagnostics", "Диагностика рендера"), prefs.diagnostics) { model.updatePreferences(prefs.copy(diagnostics = it)) } }
         item {
             Eyebrow(tr("PRESETS", "ПРЕСЕТЫ"))

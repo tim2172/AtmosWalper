@@ -1,9 +1,14 @@
 package com.atmos.engine.app
 
+import android.Manifest
+import android.annotation.SuppressLint
 import android.app.Application
 import android.app.WallpaperManager
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.os.Environment
+import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -19,6 +24,7 @@ import com.atmos.engine.storage.ImageFiles
 import com.atmos.engine.storage.PresetRecord
 import com.atmos.engine.wallpaper.wallpaperComponent
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -30,6 +36,7 @@ import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 internal data class CatalogState(
     val items: List<CatalogImage> = emptyList(), val loading: Boolean = false,
@@ -112,6 +119,52 @@ class AtmosViewModel(private val app: Application) : AndroidViewModel(app) {
             it.copy(background = Backdrop(file = file), layers = if (keepEffects) it.layers else emptyList())
         }
         flushDraft(); open()
+    }
+
+    @SuppressLint("MissingPermission") // Checked before reading; also handle vendor-specific restrictions.
+    internal fun importCurrentWallpaper(screen: Int, requestAccess: () -> Unit, open: () -> Unit) = perform {
+        val manager = WallpaperManager.getInstance(app)
+        val which = withContext(Dispatchers.IO) {
+            if (screen == WallpaperManager.FLAG_LOCK && manager.getWallpaperId(screen) < 0) {
+                WallpaperManager.FLAG_SYSTEM
+            } else screen
+        }
+        val info = withContext(Dispatchers.IO) {
+            if (Build.VERSION.SDK_INT >= 34) manager.getWallpaperInfo(which)
+            else if (which == WallpaperManager.FLAG_SYSTEM) manager.wallpaperInfo else null
+        }
+        val scene = when {
+            info?.component == wallpaperComponent(app) -> presets.active.first()
+            info != null -> {
+                notify("Android can't import a frame from another live wallpaper. Choose the original photo.",
+                    "Android не отдаёт кадр чужих живых обоев. Выбери исходное фото.")
+                return@perform
+            }
+            else -> {
+                val hasAccess = if (Build.VERSION.SDK_INT >= 33) Environment.isExternalStorageManager()
+                else app.checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
+                if (!hasAccess) {
+                    requestAccess()
+                    return@perform
+                }
+                val file = try {
+                    withContext(Dispatchers.IO) {
+                        manager.getWallpaperFile(which)?.let { descriptor ->
+                            ParcelFileDescriptor.AutoCloseInputStream(descriptor).use { files.persist(it) }
+                        }
+                    }
+                } catch (_: SecurityException) { null }
+                if (file == null) {
+                    notify("The system did not provide a wallpaper image. Choose the original photo.",
+                        "Система не отдала изображение обоев. Выбери исходное фото.")
+                    return@perform
+                }
+                Scene(background = Backdrop(file = file), layers = emptyList())
+            }
+        }
+        change { scene }
+        flushDraft()
+        open()
     }
 
     fun addEffect(kind: EffectKind) = change { scene ->

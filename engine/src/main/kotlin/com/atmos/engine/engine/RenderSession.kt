@@ -26,6 +26,7 @@ import com.atmos.engine.renderer.RenderStats
 import com.atmos.engine.sensors.Tilt
 import com.atmos.engine.settings.Performance
 import com.atmos.engine.settings.RenderProfile
+import com.atmos.engine.settings.UserSettings
 import com.atmos.engine.storage.ImageFiles
 import java.util.concurrent.CountDownLatch
 import kotlin.math.roundToInt
@@ -33,6 +34,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
 class RenderSession(
@@ -58,6 +61,7 @@ class RenderSession(
     private var scene = Scene()
     private var visible = false
     private var interactive = power.isInteractive
+    private var economical = true
     private var diagnostics = false
     @Volatile private var closed = false
     private var previous = 0L
@@ -73,6 +77,7 @@ class RenderSession(
     private var retries = 0
     private var profile: RenderProfile? = null
     private var frameDeadline = 0.0
+    private var frameRateHint = 0
     private val frame = Runnable { render() }
     private val receiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -84,6 +89,17 @@ class RenderSession(
         val filter = IntentFilter().apply { addAction(Intent.ACTION_SCREEN_ON); addAction(Intent.ACTION_SCREEN_OFF) }
         if (android.os.Build.VERSION.SDK_INT >= 33) app.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
         else app.registerReceiver(receiver, filter)
+        io.launch {
+            UserSettings(app).flow.map { it.economicalRendering }.distinctUntilChanged().collect { enabled ->
+                post {
+                    if (economical != enabled) {
+                        economical = enabled
+                        profile = null
+                        wake()
+                    }
+                }
+            }
+        }
     }
 
     fun attach(target: Surface, w: Int, h: Int, display: Display?) {
@@ -93,7 +109,10 @@ class RenderSession(
                 .maxOfOrNull { candidate -> candidate.refreshRate } ?: it.refreshRate
         } ?: 60f
         post {
-            if (surface !== target) releaseGl()
+            if (surface !== target) {
+                releaseGl()
+                frameRateHint = 0
+            }
             surface = target; width = w; height = h; refresh = hz.roundToInt().coerceIn(24, 240)
             retries = 0; profile = null; frameDeadline = 0.0
             wake()
@@ -104,7 +123,7 @@ class RenderSession(
         if (closed) return
         val detached = CountDownLatch(1)
         if (handler.post {
-                try { surface = null; wake(); releaseGl() }
+                try { surface = null; frameRateHint = 0; wake(); releaseGl() }
                 finally { detached.countDown() }
             }) detached.await()
     }
@@ -124,11 +143,20 @@ class RenderSession(
 
     private fun post(action: () -> Unit) { if (!closed) handler.post { if (!closed) action() } }
     private fun ready() = !closed && visible && interactive && width > 0 && height > 0 && surface?.isValid == true
+    private fun updateFrameRateHint(fps: Int) {
+        if (fps == frameRateHint || android.os.Build.VERSION.SDK_INT < 30) return
+        frameRateHint = fps
+        runCatching { surface?.setFrameRate(fps.toFloat(), Surface.FRAME_RATE_COMPATIBILITY_DEFAULT) }
+    }
+
     private fun wake() {
         val running = ready()
-        tilt.setRunning(running && (scene.parallax > 0f || scene.particleTilt > 0f && scene.layers.any { it.enabled && it.intensity > 0f }))
+        tilt.setRunning(running && !economical && (scene.parallax > 0f ||
+            scene.particleTilt > 0f && scene.layers.any { it.enabled && it.intensity > 0f }))
         if (!running) {
             handler.removeCallbacks(frame)
+            updateFrameRateHint(0)
+            profile = null
             previous = 0; frameDeadline = 0.0
             reportAt = 0; frameCount = 0; frameSum = 0f
         } else if (!handler.hasCallbacks(frame)) handler.post(frame)
@@ -142,17 +170,13 @@ class RenderSession(
             val now = SystemClock.uptimeMillis()
             if (profile == null || now >= environmentAt) {
                 performance.sampleEnvironment(refresh)
-                val next = performance.profile(scene.quality, scene.fps, refresh)
-                if (profile?.fps != next.fps) {
-                    frameDeadline = 0.0
-                    if (android.os.Build.VERSION.SDK_INT >= 30) runCatching {
-                        surface?.setFrameRate(next.fps.toFloat(), Surface.FRAME_RATE_COMPATIBILITY_DEFAULT)
-                    }
-                }
+                val next = performance.profile(scene.quality, scene.fps, refresh, economical)
+                if (profile?.fps != next.fps) frameDeadline = 0.0
                 profile = next
                 environmentAt = now + 2000
             }
             val target = checkNotNull(profile)
+            updateFrameRateHint(target.fps)
             val dt = if (previous == 0L) 1f / target.fps else ((start - previous) * 1e-9f).coerceIn(.001f, .065f)
             previous = start
             val current = checkNotNull(renderer)
@@ -162,7 +186,7 @@ class RenderSession(
                 releaseGl()
                 if (ready() && retries++ < 3) handler.postDelayed(frame,
                     if (swap == EGL_BAD_SURFACE || swap == EGL_BAD_NATIVE_WINDOW) 80 else 160)
-                else tilt.setRunning(false)
+                else { tilt.setRunning(false); updateFrameRateHint(0) }
                 return
             }
             retries = 0
@@ -180,6 +204,7 @@ class RenderSession(
             if (retries++ < 2 && ready()) handler.postDelayed(frame, 500)
             else {
                 tilt.setRunning(false)
+                updateFrameRateHint(0)
                 main.post { if (!closed) onError(error.message.orEmpty()) }
             }
         }
@@ -241,6 +266,6 @@ class RenderSession(
         closed = true
         app.unregisterReceiver(receiver)
         io.cancel()
-        handler.post { handler.removeCallbacks(frame); tilt.setRunning(false); releaseGl(); thread.quitSafely() }
+        handler.post { wake(); releaseGl(); thread.quitSafely() }
     }
 }

@@ -1,9 +1,16 @@
 package com.atmos.engine.app
 
+import android.Manifest
 import android.app.Activity
+import android.app.WallpaperManager
+import android.content.ActivityNotFoundException
+import android.content.Intent
 import android.graphics.Point
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
+import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
@@ -92,6 +99,9 @@ private val light = lightColorScheme(primary = Color(0xff254f83), secondary = Co
     var presetId by rememberSaveable { mutableStateOf<String?>(null) }
     var presetName by rememberSaveable { mutableStateOf("Atmos") }
     var detail by remember { mutableStateOf<CatalogImage?>(null) }
+    var chooseWallpaperScreen by rememberSaveable { mutableStateOf(false) }
+    var askWallpaperAccess by rememberSaveable { mutableStateOf<Int?>(null) }
+    var pendingWallpaperScreen by rememberSaveable { mutableStateOf<Int?>(null) }
     val snackbar = remember { SnackbarHostState() }
     val russian = tr("en", "ru") == "ru"
     val screenState = rememberSaveableStateHolder()
@@ -143,6 +153,18 @@ private val light = lightColorScheme(primary = Color(0xff254f83), secondary = Co
     }
     val pickPhoto = { photo.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }
     val openEditor = { presetId = null; presetName = "Atmos"; editor = true }
+    val importWallpaper: (Int) -> Unit = { screen ->
+        model.importCurrentWallpaper(screen, requestAccess = { askWallpaperAccess = screen }, open = openEditor)
+    }
+    val wallpaperAccessResult: (Boolean) -> Unit = { granted ->
+        val screen = pendingWallpaperScreen
+        pendingWallpaperScreen = null
+        if (granted && screen != null) importWallpaper(screen)
+    }
+    val allFilesAccess = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        wallpaperAccessResult(Build.VERSION.SDK_INT >= 30 && Environment.isExternalStorageManager())
+    }
+    val readImagesAccess = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission(), wallpaperAccessResult)
     val closeEditor = { screenState.removeState("editor"); editor = false }
     val openRecord: (PresetRecord) -> Unit = { presetId = it.id; presetName = it.name; model.open(it); editor = true }
     val openImage: (CatalogImage) -> Unit = { detail = it; model.view(it) }
@@ -180,22 +202,67 @@ private val light = lightColorScheme(primary = Color(0xff254f83), secondary = Co
                             { name -> model.save(name, presetId) { record -> presetName = record.name; presetId = record.id } },
                             { include -> if (include) zip.launch("atmos-preset.zip") else json.launch("atmos-preset.json") })
                     }
-                    tab == 0 -> Home(model, preferences.diagnostics, pickPhoto, openEditor, openRecord) { tab = 1 }
+                    tab == 0 -> Home(model, preferences.diagnostics, pickPhoto, { chooseWallpaperScreen = true },
+                        openEditor, openRecord) { tab = 1 }
                     tab == 1 -> screenState.SaveableStateProvider("catalog") { CatalogScreen(model, openImage) }
                     tab == 2 -> FavoritesScreen(model, openImage)
                     else -> SettingsScreen(model, preferences, { import.launch(arrayOf("application/json", "application/zip", "application/octet-stream", "text/plain")) }, openRecord)
                 }
             }
         }
+        if (chooseWallpaperScreen) AlertDialog(
+            onDismissRequest = { chooseWallpaperScreen = false },
+            title = { Text(tr("Use current wallpaper", "Текущие обои")) },
+            text = {
+                Column {
+                    DropdownMenuItem({ Text(tr("Home screen", "Главный экран")) }, {
+                        chooseWallpaperScreen = false
+                        importWallpaper(WallpaperManager.FLAG_SYSTEM)
+                    })
+                    DropdownMenuItem({ Text(tr("Lock screen", "Экран блокировки")) }, {
+                        chooseWallpaperScreen = false
+                        importWallpaper(WallpaperManager.FLAG_LOCK)
+                    })
+                }
+            },
+            confirmButton = { TextButton({ chooseWallpaperScreen = false }) { Text(tr("Cancel", "Отмена")) } },
+        )
+        askWallpaperAccess?.let { screen ->
+            AlertDialog(
+                onDismissRequest = { askWallpaperAccess = null },
+                title = { Text(tr("Allow reading the current wallpaper", "Разрешить чтение текущих обоев")) },
+                text = { Text(if (Build.VERSION.SDK_INT >= 33) tr(
+                    "Android requires All files access to read the wallpaper. Atmos Engine uses it only to import the selected wallpaper. You can revoke it afterward.",
+                    "Для чтения обоев Android требует «Доступ ко всем файлам». Atmos Engine использует его только для импорта выбранных обоев. После импорта доступ можно отключить.",
+                ) else tr("Allow access to photos to import the wallpaper.", "Разреши доступ к фото, чтобы импортировать обои.")) },
+                confirmButton = {
+                    TextButton({
+                        askWallpaperAccess = null
+                        pendingWallpaperScreen = screen
+                        if (Build.VERSION.SDK_INT >= 33) {
+                            try {
+                                allFilesAccess.launch(Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                                    Uri.fromParts("package", context.packageName, null)))
+                            } catch (_: ActivityNotFoundException) {
+                                pendingWallpaperScreen = null
+                                model.notify("Permission settings are unavailable. Choose the original photo.",
+                                    "Настройки доступа недоступны. Выбери исходное фото.")
+                            }
+                        } else readImagesAccess.launch(Manifest.permission.READ_EXTERNAL_STORAGE)
+                    }) { Text(tr("Continue", "Продолжить")) }
+                },
+                dismissButton = { TextButton({ askWallpaperAccess = null }) { Text(tr("Cancel", "Отмена")) } },
+            )
+        }
     }
 }
 
-@Composable private fun Home(model: AtmosViewModel, diagnostics: Boolean, pick: () -> Unit, editor: () -> Unit,
+@Composable private fun Home(model: AtmosViewModel, diagnostics: Boolean, pick: () -> Unit, current: () -> Unit, editor: () -> Unit,
                             open: (PresetRecord) -> Unit, catalog: () -> Unit) {
     val scene by model.active.collectAsStateWithLifecycle()
     val installed by model.installed.collectAsStateWithLifecycle()
     val saved by model.saved.collectAsStateWithLifecycle()
-    val showPreview = rememberSaveable { mutableStateOf(true) }
+    val showPreview = rememberSaveable { mutableStateOf(false) }
     LazyColumn(contentPadding = PaddingValues(18.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
         item {
             Text("Atmos Engine", style = MaterialTheme.typography.headlineLarge, fontWeight = FontWeight.SemiBold)
@@ -203,6 +270,7 @@ private val light = lightColorScheme(primary = Color(0xff254f83), secondary = Co
                 style = MaterialTheme.typography.bodyMedium)
         }
         item { Button(pick, Modifier.fillMaxWidth()) { Text(tr("Choose photo", "Выбрать фото")) } }
+        item { OutlinedButton(current, Modifier.fillMaxWidth()) { Text(tr("Use current wallpaper", "Текущие обои")) } }
         item {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedButton(catalog, Modifier.weight(1f)) { Text(tr("Catalog", "Каталог")) }
